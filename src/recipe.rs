@@ -12,6 +12,30 @@ use crate::remote::Source;
 
 pub const RECIPE: &str = "devplay.toml";
 
+const EXAMPLE: &str = r#"# devplay.toml at the project root
+files = ["dist/my-tool", "dist/default-plugins/"]
+command = ["dist/my-tool"]
+"#;
+
+pub fn print_help() {
+    print!(
+        "Put {RECIPE} at the project root on the build machine.
+
+{EXAMPLE}
+files    List existing build outputs relative to the project root.
+         Directories are copied recursively and paths keep their layout.
+         Use literal paths without '..'. Include any runtime assets.
+
+command  List the executable path followed by any default arguments.
+         Include the executable in files directly or inside a listed directory.
+         Arguments are literal. Devplay appends the caller's arguments.
+
+Replace the example paths with this project's actual build outputs.
+The recipe describes what to copy and run. Keep building as usual.
+"
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
@@ -82,7 +106,7 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub fn review(source: &Source, bytes: &[u8]) -> Result<()> {
+pub fn review(source: &Source, bytes: &[u8], action: &str) -> Result<()> {
     let mut terminal = OpenOptions::new()
         .read(true)
         .write(true)
@@ -106,7 +130,7 @@ pub fn review(source: &Source, bytes: &[u8]) -> Result<()> {
         terminal,
         "Future builds from this source can run with your local permissions and environment."
     )?;
-    write!(terminal, "Approve this recipe and run? [y/N] ")?;
+    write!(terminal, "Approve this recipe and {action}? [y/N] ")?;
     terminal.flush()?;
     let mut answer = String::new();
     BufReader::new(terminal).read_line(&mut answer)?;
@@ -120,6 +144,13 @@ pub fn review(source: &Source, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_help_example_is_a_valid_recipe() {
+        let recipe = Recipe::parse(EXAMPLE.as_bytes()).unwrap();
+        assert_eq!(recipe.files, ["dist/default-plugins", "dist/my-tool"]);
+        assert_eq!(recipe.command, ["dist/my-tool"]);
+    }
 
     #[test]
     fn retains_bundled_layout_and_literal_default_arguments() {

@@ -1,0 +1,109 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use tempfile::TempDir;
+
+use crate::{
+    recipe::{self, RECIPE, Recipe},
+    remote::Source,
+};
+
+pub struct BundleCommand {
+    pub executable: PathBuf,
+    pub default_args: Vec<String>,
+}
+
+impl BundleCommand {
+    pub fn open(bundle: &Path, recipe: Recipe) -> Result<Self> {
+        let files = bundle.join("files");
+        let mut command = recipe.command.into_iter();
+        let entry = command.next().context("expected a recipe executable")?;
+        let executable = files.join(&entry);
+        let resolved = executable
+            .canonicalize()
+            .with_context(|| format!("find executable {entry:?}"))?;
+        ensure!(
+            resolved.starts_with(files.canonicalize()?),
+            "executable {entry:?} resolves outside the bundle"
+        );
+        let metadata = resolved.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            "{entry:?} must be an executable file"
+        );
+        Ok(Self {
+            executable,
+            default_args: command.collect(),
+        })
+    }
+}
+
+pub fn approval_dir(config: &Path, source: &Source) -> PathBuf {
+    config
+        .join("approvals")
+        .join(recipe::digest(source.to_string().as_bytes()))
+}
+
+pub fn stage(
+    root: &Path,
+    config: &Path,
+    source: &Source,
+    basis: Option<&Path>,
+    action: &str,
+) -> Result<(TempDir, BundleCommand)> {
+    let recipe_dir = TempDir::new_in(root).context("stage recipe")?;
+    source
+        .pull(&[RECIPE.into()], recipe_dir.path(), None)
+        .with_context(|| format!("fetch {RECIPE}"))?;
+    let bytes = Recipe::read(&recipe_dir.path().join(RECIPE))?;
+    let recipe = Recipe::parse(&bytes)?;
+    let approvals = approval_dir(config, source);
+    fs::create_dir_all(&approvals).context("create approval directory")?;
+    {
+        let lock = open_lock(&approvals.join("lock")).context("open recipe approval lock")?;
+        lock.lock().context("lock recipe approval")?;
+        let approval = approvals.join(recipe::digest(&bytes));
+        if !approval.try_exists()? {
+            recipe::review(source, &bytes, action)?;
+            fs::write(approval, []).context("save recipe approval")?;
+        }
+    }
+
+    let stage = tempfile::Builder::new()
+        .prefix("bundle-")
+        .tempdir_in(root)
+        .context("stage build outputs")?;
+    let files = stage.path().join("files");
+    fs::create_dir(&files)?;
+    let basis = basis.map(|path| path.join("files"));
+    source
+        .pull(&recipe.files, &files, basis.as_deref())
+        .context("sync build outputs")?;
+    for path in &recipe.files {
+        fs::symlink_metadata(files.join(path))
+            .with_context(|| format!("missing build output {path:?}"))?;
+    }
+    fs::write(stage.path().join(RECIPE), bytes).context("save synced recipe")?;
+    let command = BundleCommand::open(stage.path(), recipe)?;
+    Ok((stage, command))
+}
+
+pub fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+pub fn is_bundle_name(name: &str) -> bool {
+    name.strip_prefix("bundle-").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}

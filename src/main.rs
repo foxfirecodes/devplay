@@ -1,4 +1,6 @@
+mod bundle;
 mod cache;
+mod install;
 mod recipe;
 mod remote;
 
@@ -13,18 +15,22 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use tempfile::NamedTempFile;
 
-use crate::{cache::Cache, remote::Source};
+use crate::{cache::Cache, install::Installation, remote::Source};
 
 #[derive(Parser)]
 #[command(
     version,
     about,
+    arg_required_else_help = true,
     after_help = "Run a saved tool with dp <alias> [tool arguments...]."
 )]
 struct Cli {
+    /// Print the devplay.toml recipe format and an example.
+    #[arg(long)]
+    help_config: bool,
     /// Pull every file again, reusing existing recipe approvals.
     #[arg(long, conflicts_with = "offline")]
     refresh: bool,
@@ -32,13 +38,25 @@ struct Cli {
     #[arg(long)]
     offline: bool,
     #[command(subcommand)]
-    command: Action,
+    command: Option<Action>,
 }
 
 #[derive(Subcommand)]
 enum Action {
     /// Save a short name for an SSH project.
     Add { name: String, source: Source },
+    /// Install a saved tool as a persistent command on PATH.
+    Install {
+        alias: String,
+        /// Name of the installed command. Defaults to the alias.
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+        /// Directory on PATH that will hold the launcher.
+        #[arg(long, value_name = "DIR")]
+        bin_dir: Option<PathBuf>,
+    },
+    /// Pull a newer build of an installed command.
+    Update { name: String },
     /// Run an alias or a direct SSH project reference.
     Run {
         tool: String,
@@ -61,9 +79,18 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if cli.help_config {
+        recipe::print_help();
+        return Ok(());
+    }
+    let action = cli.command.unwrap_or_else(|| {
+        Cli::command()
+            .error(ErrorKind::MissingSubcommand, "dp requires a subcommand")
+            .exit()
+    });
     let config = state_dir("XDG_CONFIG_HOME", ".config")?;
     let aliases = config.join("aliases");
-    let (source, args) = match cli.command {
+    let (source, args) = match action {
         Action::Add { name, source } => {
             ensure!(
                 !cli.refresh && !cli.offline,
@@ -71,7 +98,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             check_alias(&name)?;
             ensure!(
-                !matches!(name.as_str(), "add" | "run" | "help"),
+                !matches!(name.as_str(), "add" | "run" | "install" | "update" | "help"),
                 "'{name}' is a built-in command"
             );
             fs::create_dir_all(&aliases).context("create alias directory")?;
@@ -80,6 +107,33 @@ fn run(cli: Cli) -> Result<()> {
             entry
                 .persist_noclobber(aliases.join(&name))
                 .with_context(|| format!("save alias '{name}' (does it already exist?)"))?;
+            return Ok(());
+        }
+        Action::Install {
+            alias,
+            name,
+            bin_dir,
+        } => {
+            ensure!(!cli.offline, "--offline applies to runs");
+            let source = load_alias(&aliases, &alias)?;
+            let name = name.as_deref().unwrap_or(&alias);
+            check_name(name, "command name")?;
+            let data = state_dir("XDG_DATA_HOME", ".local/share")?;
+            let launcher = Installation::open(&data, name)?.install(
+                &config,
+                name,
+                source,
+                bin_dir.as_deref(),
+            )?;
+            println!("Installed {name} at {}", launcher.display());
+            return Ok(());
+        }
+        Action::Update { name } => {
+            ensure!(!cli.offline, "--offline applies to runs");
+            check_name(&name, "command name")?;
+            let data = state_dir("XDG_DATA_HOME", ".local/share")?;
+            let launcher = Installation::open(&data, &name)?.update(&config, &name, cli.refresh)?;
+            println!("Updated {name} at {}", launcher.display());
             return Ok(());
         }
         Action::Run { tool, args } => (resolve(&aliases, &tool)?, args),
@@ -92,11 +146,11 @@ fn run(cli: Cli) -> Result<()> {
     };
     let cache_root = state_dir("XDG_CACHE_HOME", ".cache")?;
     let cached =
-        Cache::open(&cache_root, &config, &source)?.prepare(&source, cli.offline, cli.refresh)?;
-    let mut command = Command::new(&cached.executable);
-    command.args(&cached.default_args).args(args);
+        Cache::open(&cache_root, &source)?.prepare(&config, &source, cli.offline, cli.refresh)?;
+    let mut command = Command::new(&cached.command.executable);
+    command.args(&cached.command.default_args).args(args);
     cached.inherit_lease()?;
-    Err(command.exec()).with_context(|| format!("run {}", cached.executable.display()))
+    Err(command.exec()).with_context(|| format!("run {}", cached.command.executable.display()))
 }
 
 fn resolve(aliases: &Path, tool: &str) -> Result<Source> {
@@ -122,13 +176,17 @@ fn load_alias(aliases: &Path, name: &str) -> Result<Source> {
 }
 
 fn check_alias(name: &str) -> Result<()> {
+    check_name(name, "alias")
+}
+
+fn check_name(name: &str, kind: &str) -> Result<()> {
     ensure!(
         !name.starts_with('-')
             && !name.is_empty()
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
-        "invalid alias '{name}'; use letters, digits, hyphens or underscores"
+        "invalid {kind} '{name}'; use letters, digits, hyphens or underscores"
     );
     Ok(())
 }
@@ -140,9 +198,13 @@ fn state_dir(variable: &str, fallback: &str) -> Result<PathBuf> {
     {
         return Ok(directory.join("devplay"));
     }
-    let home = env::var_os("HOME")
+    let home = home_dir().with_context(|| format!("set {variable} or HOME to an absolute path"))?;
+    Ok(home.join(fallback).join("devplay"))
+}
+
+fn home_dir() -> Result<PathBuf> {
+    env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .with_context(|| format!("set {variable} or HOME to an absolute path"))?;
-    Ok(home.join(fallback).join("devplay"))
+        .context("HOME must be an absolute path")
 }

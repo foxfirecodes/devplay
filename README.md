@@ -51,3 +51,27 @@ dp --offline daw ./session.daw  # use the last successfully synced, approved bun
 ```
 
 Use `--refresh` when files may have changed without changing their size or modification time. Use `--offline` when you explicitly want the cached build.
+
+## Put a tool on PATH
+
+```sh
+dp install daw --as my-daw
+my-daw ./session.daw
+dp update my-daw
+```
+
+`dp install` uses the alias as the command name by default. It puts a launcher in
+`~/.local/bin` if that directory is on `PATH`. Choose another directory on
+`PATH` with `--bin-dir`. Devplay refuses to overwrite an existing command or
+install one that an earlier entry on `PATH` would shadow.
+
+The launcher runs locally, even when SSH or `dp` is unavailable. Each installed
+bundle lives under `$XDG_DATA_HOME/devplay/installed` (default
+`~/.local/share/devplay/installed`), separate from the run cache. Bundled assets
+stay next to the executable, and the launcher passes through your working
+directory, environment, and arguments.
+
+`dp update` takes the installed command name and uses the same recipe approval
+and incremental sync as `dp run`. It switches builds only after the pull
+succeeds. Use `dp --refresh update my-daw` for a clean pull. Superseded
+installed bundles are retained so a running process can still load its files.
