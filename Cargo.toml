@@ -1,0 +1,19 @@
+[package]
+name = "devplay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Run tools locally from a remote development machine's build outputs"
+
+[[bin]]
+name = "dp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rustix = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tempfile = "3"
+toml = "1"

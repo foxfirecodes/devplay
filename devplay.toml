@@ -1,0 +1,2 @@
+files = ["target/debug/dp"]
+command = ["target/debug/dp"]
