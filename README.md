@@ -104,17 +104,27 @@ your shell's `PATH` if needed.
 dp install daw --as my-daw
 my-daw ./session.daw
 dp update my-daw
+dp uninstall my-daw
 ```
 
 The installed command runs offline with its bundled files. Devplay puts its
 launcher in `~/.local/bin` or another directory on `PATH` selected with
 `--bin-dir`.
 
+`dp uninstall` takes the installed command name and keeps the saved alias.
+`dp remove daw` deletes the alias and uninstalls every command pinned from it,
+including commands installed with `--as`. Both commands refuse to delete a
+replacement at the recorded launcher path. For installs made before Devplay
+recorded the originating alias, use `dp uninstall <command>` directly.
+
 ## Reference
 
 | Command | What it does |
 | --- | --- |
+| `dp add --force daw 'studio-box:~/src/my-daw'` | Save or replace an alias. |
 | `dp add daw 'ssh://studio-box:2222/srv/my-daw'` | Save a remote project on a specific SSH port. |
+| `dp remove daw` | Remove a saved alias and its pinned commands. |
+| `dp uninstall my-daw` | Uninstall a pinned command and keep its saved alias. |
 | `dp list` | List saved aliases and their SSH sources in alphabetical order. |
 | `dp --help-config` | Show the recipe format and a copyable example. |
 | `dp --refresh daw` | Pull a fresh copy and reuse recipe approval. |

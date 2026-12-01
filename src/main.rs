@@ -7,7 +7,8 @@ mod remote;
 use std::{
     env,
     ffi::OsString,
-    fs, io,
+    fs::{self, File},
+    io,
     io::Write,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -44,7 +45,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Save a short name for an SSH project.
-    Add { name: String, source: Source },
+    Add {
+        name: String,
+        source: Source,
+        /// Replace the source if the alias already exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove a saved alias and uninstall its pinned commands.
+    Remove { name: String },
     /// List saved aliases and their SSH sources.
     List,
     /// Install a saved tool as a persistent command on PATH.
@@ -59,6 +68,8 @@ enum Action {
     },
     /// Pull a newer build of an installed command.
     Update { name: String },
+    /// Uninstall a pinned command while keeping its saved alias.
+    Uninstall { name: String },
     /// Run an alias or a direct SSH project reference.
     Run {
         tool: String,
@@ -92,29 +103,62 @@ fn run(cli: Cli) -> Result<()> {
     });
     let config = state_dir("XDG_CONFIG_HOME", ".config")?;
     let aliases = config.join("aliases");
-    if matches!(action, Action::Add { .. } | Action::List) {
+    if matches!(
+        action,
+        Action::Add { .. } | Action::Remove { .. } | Action::List | Action::Uninstall { .. }
+    ) {
         ensure!(
             !cli.refresh && !cli.offline,
             "--refresh and --offline apply to runs"
         );
     }
     let (source, args) = match action {
-        Action::Add { name, source } => {
+        Action::Add {
+            name,
+            source,
+            force,
+        } => {
             check_alias(&name)?;
             ensure!(
                 !matches!(
                     name.as_str(),
-                    "add" | "list" | "run" | "install" | "update" | "help"
+                    "add" | "remove" | "list" | "run" | "install" | "update" | "uninstall" | "help"
                 ),
                 "'{name}' is a built-in command"
             );
+            let _lock = lock_alias(&config, &name)?;
             fs::create_dir_all(&aliases).context("create alias directory")?;
             let mut entry = NamedTempFile::new_in(&aliases).context("create alias")?;
             entry.write_all(source.to_string().as_bytes())?;
-            entry
-                .persist_noclobber(aliases.join(&name))
-                .with_context(|| format!("save alias '{name}' (does it already exist?)"))?;
-            return Ok(());
+            let path = aliases.join(&name);
+            let saved = if force {
+                entry.persist(path)
+            } else {
+                entry.persist_noclobber(path)
+            };
+            match saved {
+                Ok(_) => return Ok(()),
+                Err(error) if !force && error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    anyhow::bail!("alias '{name}' already exists. Use dp add --force to replace it")
+                }
+                Err(error) => return Err(error).with_context(|| format!("save alias '{name}'")),
+            }
+        }
+        Action::Remove { name } => {
+            check_alias(&name)?;
+            let _lock = lock_alias(&config, &name)?;
+            let entry = aliases.join(&name);
+            match fs::symlink_metadata(&entry) {
+                Ok(metadata) => ensure!(!metadata.is_dir(), "alias '{name}' is a directory"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    anyhow::bail!("unknown alias '{name}'")
+                }
+                Err(error) => return Err(error).with_context(|| format!("inspect alias '{name}'")),
+            }
+            let alias = aliases.canonicalize()?.join(&name);
+            let data = state_dir("XDG_DATA_HOME", ".local/share")?;
+            Installation::uninstall_alias(&data, &alias)?;
+            return fs::remove_file(alias).with_context(|| format!("remove alias '{name}'"));
         }
         Action::List => return list_aliases(&aliases),
         Action::Install {
@@ -123,6 +167,8 @@ fn run(cli: Cli) -> Result<()> {
             bin_dir,
         } => {
             ensure!(!cli.offline, "--offline applies to runs");
+            check_alias(&alias)?;
+            let _lock = lock_alias(&config, &alias)?;
             let source = load_alias(&aliases, &alias)?;
             let name = name.as_deref().unwrap_or(&alias);
             check_name(name, "command name")?;
@@ -131,6 +177,7 @@ fn run(cli: Cli) -> Result<()> {
                 &config,
                 name,
                 source,
+                aliases.canonicalize()?.join(&alias),
                 bin_dir.as_deref(),
             )?;
             println!("Installed {name} at {}", launcher.display());
@@ -142,6 +189,13 @@ fn run(cli: Cli) -> Result<()> {
             let data = state_dir("XDG_DATA_HOME", ".local/share")?;
             let launcher = Installation::open(&data, &name)?.update(&config, &name, cli.refresh)?;
             println!("Updated {name} at {}", launcher.display());
+            return Ok(());
+        }
+        Action::Uninstall { name } => {
+            check_name(&name, "command name")?;
+            let data = state_dir("XDG_DATA_HOME", ".local/share")?;
+            Installation::uninstall_named(&data, &name)?;
+            println!("Uninstalled {name}");
             return Ok(());
         }
         Action::Run { tool, args } => (resolve(&aliases, &tool)?, args),
@@ -215,6 +269,15 @@ fn read_alias(aliases: &Path, name: &str) -> Result<Option<Source>> {
 
 fn check_alias(name: &str) -> Result<()> {
     check_name(name, "alias")
+}
+
+fn lock_alias(config: &Path, name: &str) -> Result<File> {
+    // Keep the lock separate from the alias file, which add and remove can replace.
+    let dir = config.join("alias-locks");
+    fs::create_dir_all(&dir).context("create alias lock directory")?;
+    let lock = bundle::open_lock(&dir.join(name)).context("open alias lock")?;
+    lock.lock().context("lock alias")?;
+    Ok(lock)
 }
 
 fn check_name(name: &str, kind: &str) -> Result<()> {

@@ -15,6 +15,34 @@ fn run_dp(config: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn replacing_an_alias_requires_force_and_removing_it_frees_the_name() {
+    let config = tempfile::tempdir().unwrap();
+    let entry = config.path().join("devplay/aliases/daw");
+    let dp = |args: &[&str]| run_dp(config.path(), args);
+
+    assert!(dp(&["add", "daw", "old-box:~/project"]).status.success());
+    let duplicate = dp(&["add", "daw", "new-box:~/project"]);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("dp add --force"));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "old-box:~/project/");
+
+    let replaced = dp(&["add", "--force", "daw", "new-box:~/project"]);
+    assert!(replaced.status.success());
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "new-box:~/project/");
+
+    assert!(dp(&["remove", "daw"]).status.success());
+    let missing = dp(&["run", "daw"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown alias 'daw'"));
+    assert!(!dp(&["remove", "daw"]).status.success());
+    assert!(
+        dp(&["add", "--force", "daw", "old-box:~/project"])
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn list_shows_saved_aliases_and_sources_in_name_order() {
     let config = tempfile::tempdir().unwrap();
     let dp = |args: &[&str]| run_dp(config.path(), args);

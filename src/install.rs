@@ -1,7 +1,7 @@
 use std::{
     env,
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::{
         ffi::OsStrExt,
@@ -26,13 +26,37 @@ pub struct Installation {
 struct Registration {
     source: Source,
     launcher: PathBuf,
+    alias: Option<PathBuf>,
 }
 
 impl Installation {
     pub fn open(data: &Path, name: &str) -> Result<Self> {
         let root = data.join("installed").join(name);
-        fs::create_dir_all(root.join("builds")).context("create installation directory")?;
+        fs::create_dir_all(&root).context("create installation directory")?;
         let lock = open_lock(&root.join("lock")).context("open installation lock")?;
+        Self::lock(root, lock)
+    }
+
+    fn open_existing(root: PathBuf) -> Result<Option<Self>> {
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("inspect installation directory"),
+        }
+        let lock = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("lock"))
+        {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("open installation lock"),
+        };
+        Self::lock(root, lock).map(Some)
+    }
+
+    fn lock(root: PathBuf, lock: File) -> Result<Self> {
         lock.lock().context("lock installation")?;
         Ok(Self { root, _lock: lock })
     }
@@ -42,14 +66,21 @@ impl Installation {
         config: &Path,
         name: &str,
         source: Source,
+        alias: PathBuf,
         bin_dir: Option<&Path>,
     ) -> Result<PathBuf> {
+        self.finish_uninstall()?;
         ensure!(
             self.current()?.is_none(),
             "'{name}' is already installed; use dp update {name}"
         );
         let launcher = find_launcher_path(name, bin_dir)?;
-        self.deploy(config, Registration { source, launcher }, None, "install")
+        let registration = Registration {
+            source,
+            launcher,
+            alias: Some(alias),
+        };
+        self.deploy(config, registration, None, "install")
     }
 
     pub fn update(&self, config: &Path, name: &str, refresh: bool) -> Result<PathBuf> {
@@ -61,8 +92,98 @@ impl Installation {
         self.deploy(config, registration, basis, "update")
     }
 
+    pub fn uninstall_named(data: &Path, name: &str) -> Result<()> {
+        let installation = Self::open_existing(data.join("installed").join(name))?
+            .with_context(|| format!("'{name}' is not installed by Devplay"))?;
+        ensure!(
+            installation.uninstall(None)?,
+            "'{name}' is not installed by Devplay"
+        );
+        Ok(())
+    }
+
+    pub fn uninstall_alias(data: &Path, alias: &Path) -> Result<()> {
+        let entries = match fs::read_dir(data.join("installed")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("list installations"),
+        };
+        for entry in entries {
+            let entry = entry.context("read installation directory entry")?;
+            let Some(installation) = Self::open_existing(entry.path())? else {
+                continue;
+            };
+            installation
+                .uninstall(Some(alias))
+                .with_context(|| format!("uninstall '{}'", entry.file_name().display()))?;
+        }
+        Ok(())
+    }
+
+    fn uninstall(&self, alias: Option<&Path>) -> Result<bool> {
+        if self.finish_uninstall()? {
+            return Ok(true);
+        }
+        let Some(current) = self.current()? else {
+            return Ok(false);
+        };
+        if let Some(alias) = alias
+            && Registration::read_alias(&current)?.as_deref() != Some(alias)
+        {
+            return Ok(false);
+        }
+        let registration = Registration::read(&current)?;
+        let launcher = &registration.launcher;
+        ensure!(
+            launcher.file_name() == self.root.file_name(),
+            "invalid installed launcher path"
+        );
+        match fs::read_link(launcher) {
+            Ok(link) if link == self.root.join("current/launch") => {
+                fs::remove_file(launcher)
+                    .with_context(|| format!("remove launcher at {}", launcher.display()))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => anyhow::bail!(
+                "refusing to remove {} because it is not this Devplay installation's launcher",
+                launcher.display()
+            ),
+        }
+        fs::rename(self.root.join("current"), self.root.join("uninstalling"))
+            .context("deactivate installed build")?;
+        self.finish_uninstall()
+    }
+
+    fn finish_uninstall(&self) -> Result<bool> {
+        // Keep the marker until cleanup succeeds so an interrupted uninstall can resume.
+        let marker = self.root.join("uninstalling");
+        if self.build_pointer("uninstalling")?.is_none() {
+            return Ok(false);
+        }
+        ensure!(
+            self.build_pointer("current")?.is_none(),
+            "pending uninstall conflicts with an active installation"
+        );
+        match fs::remove_dir_all(self.root.join("builds")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("remove installed builds"),
+        }
+        fs::remove_file(marker).context("finish uninstall")?;
+        Ok(true)
+    }
+
     fn current(&self) -> Result<Option<PathBuf>> {
-        match fs::read_link(self.root.join("current")) {
+        let Some(build) = self.build_pointer("current")? else {
+            return Ok(None);
+        };
+        let metadata = fs::symlink_metadata(&build).context("inspect installed build")?;
+        ensure!(metadata.is_dir(), "installed build is not a directory");
+        Ok(Some(build))
+    }
+
+    fn build_pointer(&self, name: &str) -> Result<Option<PathBuf>> {
+        match fs::read_link(self.root.join(name)) {
             Ok(target) => {
                 ensure!(
                     target.parent() == Some(Path::new("builds"))
@@ -72,12 +193,10 @@ impl Installation {
                             .is_some_and(is_bundle_name),
                     "invalid installation pointer"
                 );
-                let build = self.root.join(target);
-                ensure!(build.is_dir(), "installed build is missing");
-                Ok(Some(build))
+                Ok(Some(self.root.join(target)))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).context("read installation pointer"),
+            Err(error) => Err(error).with_context(|| format!("read '{name}' installation pointer")),
         }
     }
 
@@ -88,11 +207,14 @@ impl Installation {
         basis: Option<&Path>,
         action: &str,
     ) -> Result<PathBuf> {
-        let Registration { source, launcher } = &registration;
+        let Registration {
+            source, launcher, ..
+        } = &registration;
         let target = self.root.join("current/launch");
         launcher_exists(launcher, &target)?;
 
         let builds = self.root.join("builds");
+        fs::create_dir_all(&builds).context("create installed builds directory")?;
         let (stage, command) = bundle::stage(&builds, config, source, basis, action)?;
         registration.write(stage.path())?;
         write_launcher(&stage.path().join("launch"), &command)?;
@@ -130,7 +252,20 @@ impl Registration {
         Ok(Self {
             source: source.parse().context("parse installed source")?,
             launcher,
+            alias: Self::read_alias(build)?,
         })
+    }
+
+    fn read_alias(build: &Path) -> Result<Option<PathBuf>> {
+        let bytes = match fs::read(build.join("alias-path")) {
+            Ok(bytes) => bytes,
+            // Existing builds may predate alias tracking.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("read installed alias path"),
+        };
+        let alias = PathBuf::from(OsStr::from_bytes(&bytes));
+        ensure!(alias.is_absolute(), "invalid installed alias path");
+        Ok(Some(alias))
     }
 
     fn write(&self, build: &Path) -> Result<()> {
@@ -140,7 +275,12 @@ impl Registration {
             build.join("launcher-path"),
             self.launcher.as_os_str().as_bytes(),
         )
-        .context("record installed launcher path")
+        .context("record installed launcher path")?;
+        if let Some(alias) = &self.alias {
+            fs::write(build.join("alias-path"), alias.as_os_str().as_bytes())
+                .context("record installed alias path")?;
+        }
+        Ok(())
     }
 }
 
