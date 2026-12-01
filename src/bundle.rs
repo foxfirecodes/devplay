@@ -58,7 +58,7 @@ pub fn stage(
 ) -> Result<(TempDir, BundleCommand)> {
     let recipe_dir = TempDir::new_in(root).context("stage recipe")?;
     source
-        .pull(&[RECIPE.into()], recipe_dir.path(), None)
+        .pull(&[RECIPE.into()], recipe_dir.path(), None, false)
         .with_context(|| format!("fetch {RECIPE}"))?;
     let bytes = Recipe::read(&recipe_dir.path().join(RECIPE))?;
     let recipe = Recipe::parse(&bytes)?;
@@ -82,7 +82,7 @@ pub fn stage(
     fs::create_dir(&files)?;
     let basis = basis.map(|path| path.join("files"));
     source
-        .pull(&recipe.files, &files, basis.as_deref())
+        .pull(&recipe.files, &files, basis.as_deref(), true)
         .context("sync build outputs")?;
     for path in &recipe.files {
         fs::symlink_metadata(files.join(path))

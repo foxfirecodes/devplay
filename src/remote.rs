@@ -1,11 +1,13 @@
 use std::{
+    env,
     ffi::OsString,
     fmt,
-    io::Write,
+    io::{self, BufRead, BufReader, IsTerminal, Seek, Write},
     net::Ipv6Addr,
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     str::FromStr,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -95,7 +97,13 @@ impl Source {
         }
     }
 
-    pub fn pull(&self, paths: &[String], destination: &Path, basis: Option<&Path>) -> Result<()> {
+    pub fn pull(
+        &self,
+        paths: &[String],
+        destination: &Path,
+        basis: Option<&Path>,
+        show_progress: bool,
+    ) -> Result<()> {
         let mut list = NamedTempFile::new().context("create rsync file list")?;
         for path in paths {
             // The ./ prefix also keeps rsync from interpreting leading # or ; as comments.
@@ -123,22 +131,100 @@ impl Source {
             option.push(basis);
             command.arg(option);
         }
-        let status = command
+        let interactive = show_progress
+            && io::stderr().is_terminal()
+            && env::var_os("TERM").as_deref() != Some("dumb".as_ref());
+        if interactive {
+            command.args(["--info=progress2", "--outbuf=N"]);
+        }
+        command
             .arg("--")
             .arg(self.rsync_target())
             .arg(destination)
-            .stdin(list.reopen().context("reopen rsync file list")?)
-            .stdout(Stdio::null())
-            .status()
-            .context("launch rsync")?;
+            .stdin(list.reopen().context("reopen rsync file list")?);
+        let status = if interactive {
+            pull_with_progress(&mut command)?
+        } else {
+            command
+                .stdout(Stdio::null())
+                .status()
+                .context("launch rsync")?
+        };
         ensure!(status.success(), "rsync from {self} failed ({status})");
         Ok(())
     }
 }
 
+fn pull_with_progress(command: &mut Command) -> Result<ExitStatus> {
+    // Keep diagnostics off the progress line, then replay them as normal.
+    let mut diagnostics = tempfile::tempfile().context("capture rsync diagnostics")?;
+    let started = Instant::now();
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(diagnostics.try_clone()?)
+        .spawn()
+        .context("launch rsync")?;
+    let stdout = child.stdout.take().context("read rsync progress")?;
+    let mut terminal = io::stderr().lock();
+    let mut reader = BufReader::new(stdout);
+    let mut frame = Vec::new();
+    let mut shown = None;
+    let read_result = loop {
+        frame.clear();
+        match reader.read_until(b'\r', &mut frame) {
+            Ok(0) => break Ok(()),
+            Err(error) => break Err(error),
+            Ok(_) => {}
+        }
+        if let Some(percent) = progress_percent(&frame)
+            && shown != Some(percent)
+            && (shown.is_some()
+                || (percent < 100 && started.elapsed() >= Duration::from_millis(150)))
+        {
+            let _ = write!(terminal, "\r\x1b[2KDownloading {percent}%");
+            let _ = terminal.flush();
+            shown = Some(percent);
+        }
+    };
+    if shown.is_some() {
+        let _ = write!(terminal, "\r\x1b[2K");
+        let _ = terminal.flush();
+    }
+    drop(reader);
+    let status = child.wait().context("wait for rsync")?;
+    diagnostics.rewind()?;
+    io::copy(&mut diagnostics, &mut terminal)?;
+    read_result.context("read rsync progress")?;
+    Ok(status)
+}
+
+fn progress_percent(frame: &[u8]) -> Option<u8> {
+    let frame = str::from_utf8(frame.strip_suffix(b"\r").unwrap_or(frame)).ok()?;
+    let percent: u8 = frame
+        .split_ascii_whitespace()
+        .nth(1)?
+        .strip_suffix('%')?
+        .parse()
+        .ok()?;
+    (percent <= 100).then_some(percent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_rsync_progress_without_printing_raw_output() {
+        assert_eq!(
+            progress_percent(b" 1,081,344 34% 1024.00kB/s 0:00:02  \r"),
+            Some(34)
+        );
+        assert_eq!(
+            progress_percent(b" 8,192 100% 45.50MB/s 0:00:00 (xfr#1, to-chk=0/1)\n"),
+            Some(100)
+        );
+        assert_eq!(progress_percent(b"skipping unsafe symlink"), None);
+    }
 
     #[test]
     fn accepts_ssh_aliases_and_literal_spaces_in_the_remote_path() {
