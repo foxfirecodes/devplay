@@ -45,6 +45,8 @@ struct Cli {
 enum Action {
     /// Save a short name for an SSH project.
     Add { name: String, source: Source },
+    /// List saved aliases and their SSH sources.
+    List,
     /// Install a saved tool as a persistent command on PATH.
     Install {
         alias: String,
@@ -90,15 +92,20 @@ fn run(cli: Cli) -> Result<()> {
     });
     let config = state_dir("XDG_CONFIG_HOME", ".config")?;
     let aliases = config.join("aliases");
+    if matches!(action, Action::Add { .. } | Action::List) {
+        ensure!(
+            !cli.refresh && !cli.offline,
+            "--refresh and --offline apply to runs"
+        );
+    }
     let (source, args) = match action {
         Action::Add { name, source } => {
-            ensure!(
-                !cli.refresh && !cli.offline,
-                "--refresh and --offline apply to runs"
-            );
             check_alias(&name)?;
             ensure!(
-                !matches!(name.as_str(), "add" | "run" | "install" | "update" | "help"),
+                !matches!(
+                    name.as_str(),
+                    "add" | "list" | "run" | "install" | "update" | "help"
+                ),
                 "'{name}' is a built-in command"
             );
             fs::create_dir_all(&aliases).context("create alias directory")?;
@@ -109,6 +116,7 @@ fn run(cli: Cli) -> Result<()> {
                 .with_context(|| format!("save alias '{name}' (does it already exist?)"))?;
             return Ok(());
         }
+        Action::List => return list_aliases(&aliases),
         Action::Install {
             alias,
             name,
@@ -161,17 +169,47 @@ fn resolve(aliases: &Path, tool: &str) -> Result<Source> {
     }
 }
 
+fn list_aliases(aliases: &Path) -> Result<()> {
+    let entries = match fs::read_dir(aliases) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("list aliases"),
+    };
+    let mut saved = Vec::new();
+    for entry in entries {
+        let entry = entry.context("read alias directory entry")?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if check_alias(&name).is_ok()
+            && entry.file_type().context("read alias file type")?.is_file()
+            && let Some(source) = read_alias(aliases, &name)?
+        {
+            saved.push((name, source));
+        }
+    }
+    saved.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (name, source) in saved {
+        println!("{name}\t{source}");
+    }
+    Ok(())
+}
+
 fn load_alias(aliases: &Path, name: &str) -> Result<Source> {
     check_alias(name)?;
+    read_alias(aliases, name)?
+        .with_context(|| format!("unknown alias '{name}'; use dp add {name} 'HOST:~/project/path'"))
+}
+
+fn read_alias(aliases: &Path, name: &str) -> Result<Option<Source>> {
     let entry = match fs::read_to_string(aliases.join(name)) {
         Ok(entry) => entry,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            anyhow::bail!("unknown alias '{name}'; use dp add {name} 'HOST:~/project/path'");
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read alias '{name}'")),
     };
     entry
         .parse()
+        .map(Some)
         .with_context(|| format!("parse alias '{name}'"))
 }
 

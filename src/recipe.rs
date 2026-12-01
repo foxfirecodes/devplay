@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeMap,
+    env,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Component, Path, PathBuf},
@@ -17,6 +19,15 @@ files = ["dist/my-tool", "dist/default-plugins/"]
 command = ["dist/my-tool"]
 "#;
 
+const TARGET_EXAMPLE: &str = r#"[targets.linux-x86_64]
+files = ["dist/linux-x86_64/my-tool"]
+command = ["dist/linux-x86_64/my-tool"]
+
+[targets.macos-aarch64]
+files = ["dist/macos-aarch64/my-tool"]
+command = ["dist/macos-aarch64/my-tool"]
+"#;
+
 pub fn print_help() {
     print!(
         "Put {RECIPE} at the project root on the build machine.
@@ -30,10 +41,26 @@ command  List the executable path followed by any default arguments.
          Include the executable in files directly or inside a listed directory.
          Arguments are literal. Devplay appends the caller's arguments.
 
+For platform-specific builds, put files and command inside targets.<os>-<arch>
+tables. Devplay selects the exact match for the machine running dp.
+
+{TARGET_EXAMPLE}
 Replace the example paths with this project's actual build outputs.
 The recipe describes what to copy and run. Keep building as usual.
 "
     );
+}
+
+pub fn local_target() -> String {
+    format!("{}-{}", env::consts::OS, env::consts::ARCH)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeFile {
+    files: Option<Vec<String>>,
+    command: Option<Vec<String>>,
+    targets: Option<BTreeMap<String, Recipe>>,
 }
 
 #[derive(Deserialize)]
@@ -55,8 +82,32 @@ impl Recipe {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_for(bytes, &local_target())
+    }
+
+    fn parse_for(bytes: &[u8], target: &str) -> Result<Self> {
         let text = std::str::from_utf8(bytes).context("recipe must be UTF-8")?;
-        let mut recipe: Self = toml::from_str(text).with_context(|| format!("parse {RECIPE}"))?;
+        let RecipeFile {
+            files,
+            command,
+            targets,
+        } = toml::from_str(text).with_context(|| format!("parse {RECIPE}"))?;
+        let mut recipe = match (files, command, targets) {
+            (Some(files), Some(command), None) => Self { files, command },
+            (None, None, Some(mut targets)) => {
+                ensure!(
+                    !targets.is_empty(),
+                    "recipe targets must contain at least one platform"
+                );
+                targets.remove(target).with_context(|| {
+                    let available = targets.keys().cloned().collect::<Vec<_>>().join(", ");
+                    format!("{RECIPE} has no target for {target}; available targets: {available}")
+                })?
+            }
+            _ => {
+                anyhow::bail!("{RECIPE} must define either top-level files and command or targets")
+            }
+        };
         ensure!(
             !recipe.files.is_empty(),
             "recipe files must contain at least one path"
@@ -150,6 +201,27 @@ mod tests {
         let recipe = Recipe::parse(EXAMPLE.as_bytes()).unwrap();
         assert_eq!(recipe.files, ["dist/default-plugins", "dist/my-tool"]);
         assert_eq!(recipe.command, ["dist/my-tool"]);
+    }
+
+    #[test]
+    fn selects_platform_files_and_command() {
+        let bytes = TARGET_EXAMPLE.as_bytes();
+        let linux = Recipe::parse_for(bytes, "linux-x86_64").unwrap();
+        assert_eq!(linux.files, ["dist/linux-x86_64/my-tool"]);
+        assert_eq!(linux.command, ["dist/linux-x86_64/my-tool"]);
+        let macos = Recipe::parse_for(bytes, "macos-aarch64").unwrap();
+        assert_eq!(macos.files, ["dist/macos-aarch64/my-tool"]);
+        assert_eq!(macos.command, ["dist/macos-aarch64/my-tool"]);
+        let error = Recipe::parse_for(bytes, "macos-x86_64").err().unwrap();
+        assert!(error.to_string().contains(
+            "no target for macos-x86_64; available targets: linux-x86_64, macos-aarch64"
+        ));
+    }
+
+    #[test]
+    fn rejects_mixing_flat_and_platform_recipes() {
+        let mixed = format!("{EXAMPLE}\n{TARGET_EXAMPLE}");
+        assert!(Recipe::parse_for(mixed.as_bytes(), "linux-x86_64").is_err());
     }
 
     #[test]

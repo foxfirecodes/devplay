@@ -1,2 +1,15 @@
-files = ["target/debug/dp"]
-command = ["target/debug/dp"]
+[targets.linux-x86_64]
+files = ["zig-out/linux-x86_64/dp"]
+command = ["zig-out/linux-x86_64/dp"]
+
+[targets.linux-aarch64]
+files = ["zig-out/linux-aarch64/dp"]
+command = ["zig-out/linux-aarch64/dp"]
+
+[targets.macos-x86_64]
+files = ["zig-out/macos-x86_64/dp"]
+command = ["zig-out/macos-x86_64/dp"]
+
+[targets.macos-aarch64]
+files = ["zig-out/macos-aarch64/dp"]
+command = ["zig-out/macos-aarch64/dp"]

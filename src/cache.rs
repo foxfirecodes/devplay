@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub struct Cache {
-    root: PathBuf,
+    project: PathBuf,
     // Serialize syncs and pointer changes for this project. Executions hold their own lease.
     _lock: File,
 }
@@ -28,11 +28,14 @@ pub struct CachedTool {
 impl Cache {
     pub fn open(cache: &Path, source: &Source) -> Result<Self> {
         let key = recipe::digest(source.to_string().as_bytes());
-        let root = cache.join(key.as_str());
-        fs::create_dir_all(&root).context("create project cache")?;
-        let lock = open_lock(&root.join("lock")).context("open project cache lock")?;
+        let project = cache.join(key.as_str());
+        fs::create_dir_all(&project).context("create project cache")?;
+        let lock = open_lock(&project.join("lock")).context("open project cache lock")?;
         lock.lock().context("lock project cache")?;
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            project,
+            _lock: lock,
+        })
     }
 
     pub fn prepare(
@@ -42,9 +45,16 @@ impl Cache {
         offline: bool,
         refresh: bool,
     ) -> Result<CachedTool> {
-        let current = if refresh { None } else { self.current()? };
+        let target = recipe::local_target();
+        let root = self.project.join(&target);
+        let current = if refresh { None } else { Self::current(&root)? };
         if offline {
-            let current = current.context("no cached bundle; run dp online first")?;
+            let current = match current {
+                Some(current) => Some(current),
+                // Older versions stored one bundle directly in the project cache.
+                None => Self::current(&self.project)?,
+            }
+            .with_context(|| format!("no cached bundle for {target}; run dp online first"))?;
             let bytes = Recipe::read(&current.join(RECIPE))?;
             let approval = bundle::approval_dir(config, source).join(recipe::digest(&bytes));
             ensure!(
@@ -55,8 +65,8 @@ impl Cache {
             return CachedTool::open(&current, command);
         }
 
-        let (stage, command) =
-            bundle::stage(&self.root, config, source, current.as_deref(), "run")?;
+        fs::create_dir_all(&root).context("create platform cache")?;
+        let (stage, command) = bundle::stage(&root, config, source, current.as_deref(), "run")?;
         let tool = CachedTool::open(stage.path(), command)?;
         let bundle_name = stage
             .path()
@@ -64,24 +74,24 @@ impl Cache {
             .context("name staged bundle")?
             .to_owned();
 
-        let mut pointer = NamedTempFile::new_in(&self.root).context("stage cache pointer")?;
+        let mut pointer = NamedTempFile::new_in(&root).context("stage cache pointer")?;
         pointer.write_all(bundle_name.as_encoded_bytes())?;
         let bundle = stage.keep();
         pointer
-            .persist(self.root.join("current"))
+            .persist(root.join("current"))
             .context("activate synced bundle")?;
-        self.collect_retired(&bundle);
+        Self::collect_retired(&root, &bundle);
         Ok(tool)
     }
 
-    fn current(&self) -> Result<Option<PathBuf>> {
-        match fs::read_to_string(self.root.join("current")) {
+    fn current(root: &Path) -> Result<Option<PathBuf>> {
+        match fs::read_to_string(root.join("current")) {
             Ok(name) => {
                 ensure!(
                     is_bundle_name(&name),
                     "invalid cache pointer; retry with --refresh"
                 );
-                let bundle = self.root.join(name);
+                let bundle = root.join(name);
                 ensure!(
                     bundle.is_dir(),
                     "cached bundle is missing; retry with --refresh"
@@ -93,8 +103,8 @@ impl Cache {
         }
     }
 
-    fn collect_retired(&self, current: &Path) {
-        let Ok(entries) = fs::read_dir(&self.root) else {
+    fn collect_retired(root: &Path, current: &Path) {
+        let Ok(entries) = fs::read_dir(root) else {
             return;
         };
         for entry in entries.flatten() {

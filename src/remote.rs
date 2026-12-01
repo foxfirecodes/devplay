@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     fmt,
     io::Write,
+    net::Ipv6Addr,
     path::Path,
     process::{Command, Stdio},
     str::FromStr,
@@ -13,6 +14,7 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Debug)]
 pub struct Source {
     host: String,
+    port: Option<u16>,
     directory: String,
 }
 
@@ -20,19 +22,42 @@ impl FromStr for Source {
     type Err = anyhow::Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        let (host, directory) = value
-            .split_once(':')
-            .context("expected HOST:/absolute/project/path or HOST:~/project/path")?;
+        let (host, port, directory) = if let Some(url) = value.strip_prefix("ssh://") {
+            let path_start = url
+                .find('/')
+                .context("expected ssh://HOST:PORT/project/path")?;
+            let (authority, directory) = url.split_at(path_start);
+            let (host, port) = authority.rsplit_once(':').context("expected an SSH port")?;
+            let port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|&port| port != 0)
+                .context("invalid SSH port")?;
+            (host, Some(port), directory)
+        } else {
+            let (host, directory) = value
+                .split_once(':')
+                .context("expected HOST:/absolute/project/path or HOST:~/project/path")?;
+            (host, None, directory)
+        };
+        let valid_ssh_name = |name: &str| {
+            !name.is_empty()
+                && !name.starts_with('-')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        };
+        let (user, address) = host
+            .split_once('@')
+            .map_or((None, host), |(user, address)| (Some(user), address));
+        let ipv6 = port.is_some()
+            && address
+                .strip_prefix('[')
+                .and_then(|address| address.strip_suffix(']'))
+                .is_some_and(|address| address.parse::<Ipv6Addr>().is_ok());
         ensure!(
-            host.split('@').count() <= 2
-                && host.split('@').all(|part| {
-                    !part.is_empty()
-                        && !part.starts_with('-')
-                        && part.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                        })
-                }),
-            "invalid SSH host; use a hostname or SSH config alias, optionally prefixed with user@"
+            user.is_none_or(valid_ssh_name) && (valid_ssh_name(address) || ipv6),
+            "invalid SSH host; use a hostname, SSH config alias, or bracketed IPv6 address in an SSH URL"
         );
         ensure!(
             (directory.starts_with('/') || directory.starts_with("~/") || directory == "~")
@@ -44,6 +69,7 @@ impl FromStr for Source {
         let directory = format!("{}/", directory.trim_end_matches('/'));
         Ok(Self {
             host: host.into(),
+            port,
             directory,
         })
     }
@@ -51,7 +77,10 @@ impl FromStr for Source {
 
 impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.host, self.directory)
+        match self.port {
+            Some(port) => write!(f, "ssh://{}:{port}{}", self.host, self.directory),
+            None => write!(f, "{}:{}", self.host, self.directory),
+        }
     }
 }
 
@@ -62,7 +91,7 @@ impl Source {
         if let Some(path) = self.directory.strip_prefix("~/") {
             format!("{}:./{path}", self.host)
         } else {
-            self.to_string()
+            format!("{}:{}", self.host, self.directory)
         }
     }
 
@@ -74,9 +103,12 @@ impl Source {
         }
 
         let mut command = Command::new("rsync");
+        command.arg("-s");
+        match self.port {
+            Some(port) => command.arg(format!("--rsh=ssh -p {port}")),
+            None => command.arg("--rsh=ssh"),
+        };
         command.args([
-            "-s",
-            "--rsh=ssh",
             "--recursive",
             "--times",
             "--perms",
@@ -129,6 +161,23 @@ mod tests {
     }
 
     #[test]
+    fn accepts_explicit_ports_and_bracketed_ipv6_addresses() {
+        for (source, target) in [
+            ("me@127.0.0.1:2222/a project", "me@127.0.0.1:/a project/"),
+            (
+                "me@[2001:db8::1]:2222/a project",
+                "me@[2001:db8::1]:/a project/",
+            ),
+        ] {
+            let source = format!("ssh://{source}/");
+            let parsed: Source = source.parse().unwrap();
+            assert_eq!(parsed.port, Some(2222));
+            assert_eq!(parsed.to_string(), source);
+            assert_eq!(parsed.rsync_target(), target);
+        }
+    }
+
+    #[test]
     fn rejects_ssh_options_and_non_project_paths() {
         for source in [
             "-oProxyCommand:/project",
@@ -137,6 +186,11 @@ mod tests {
             "box::module",
             "box:~someone/project",
             "box:~/p/*",
+            "ssh://box:/project",
+            "ssh://box:0/project",
+            "ssh://box:65536/project",
+            "ssh://-box:2222/project",
+            "ssh://[not-an-ip]:2222/project",
         ] {
             assert!(source.parse::<Source>().is_err(), "{source}");
         }
