@@ -4,7 +4,7 @@ use std::{
     fmt,
     io::{self, BufRead, BufReader, IsTerminal, Seek, Write},
     net::Ipv6Addr,
-    path::Path,
+    path::{self, Path},
     process::{Command, ExitStatus, Stdio},
     str::FromStr,
     time::{Duration, Instant},
@@ -14,16 +14,71 @@ use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
 
 #[derive(Clone, Debug)]
-pub struct Source {
-    host: String,
-    port: Option<u16>,
-    directory: String,
+pub enum Source {
+    Local(String),
+    Ssh {
+        host: String,
+        port: Option<u16>,
+        directory: String,
+    },
 }
 
 impl FromStr for Source {
     type Err = anyhow::Error;
 
     fn from_str(value: &str) -> Result<Self> {
+        // A colon before the first slash denotes a host, as in rsync. Use ./
+        // to disambiguate a local directory whose name contains a colon.
+        let first = value.split('/').next().unwrap_or_default();
+        if first.contains(':') {
+            return Self::ssh(value);
+        }
+        ensure!(!value.is_empty(), "expected a local project path");
+        let directory = match value.strip_prefix("~/") {
+            Some(path) => crate::home_dir()?.join(path.trim_start_matches('/')),
+            None if value == "~" => crate::home_dir()?,
+            None => value.into(),
+        };
+        let directory = path::absolute(directory).context("resolve local project path")?;
+        let is_root = directory.parent().is_none();
+        let directory = directory
+            .to_str()
+            .context("local project path must be UTF-8")?;
+        ensure!(
+            !directory.chars().any(char::is_control),
+            "local project path cannot contain control characters"
+        );
+        let directory = if is_root {
+            directory
+        } else {
+            directory.trim_end_matches('/')
+        };
+        Ok(Self::Local(directory.into()))
+    }
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(directory) => f.write_str(directory),
+            Self::Ssh {
+                host,
+                port: Some(port),
+                directory,
+            } => {
+                write!(f, "ssh://{host}:{port}{directory}")
+            }
+            Self::Ssh {
+                host,
+                port: None,
+                directory,
+            } => write!(f, "{host}:{directory}"),
+        }
+    }
+}
+
+impl Source {
+    pub fn ssh(value: &str) -> Result<Self> {
         let (host, port, directory) = if let Some(url) = value.strip_prefix("ssh://") {
             let path_start = url
                 .find('/')
@@ -69,31 +124,24 @@ impl FromStr for Source {
             "expected a remote project path starting with / or ~, without control or glob characters"
         );
         let directory = format!("{}/", directory.trim_end_matches('/'));
-        Ok(Self {
+        Ok(Self::Ssh {
             host: host.into(),
             port,
             directory,
         })
     }
-}
 
-impl fmt::Display for Source {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.port {
-            Some(port) => write!(f, "ssh://{}:{port}{}", self.host, self.directory),
-            None => write!(f, "{}:{}", self.host, self.directory),
-        }
-    }
-}
-
-impl Source {
     fn rsync_target(&self) -> String {
         // SSH starts the remote rsync in the login user's home. With -s, the
         // remote shell does not see the path, so pass a relative path directly.
-        if let Some(path) = self.directory.strip_prefix("~/") {
-            format!("{}:./{path}", self.host)
-        } else {
-            format!("{}:{}", self.host, self.directory)
+        match self {
+            Self::Local(directory) => directory.clone(),
+            Self::Ssh {
+                host, directory, ..
+            } => match directory.strip_prefix("~/") {
+                Some(path) => format!("{host}:./{path}"),
+                None => format!("{host}:{directory}"),
+            },
         }
     }
 
@@ -111,10 +159,20 @@ impl Source {
         }
 
         let mut command = Command::new("rsync");
-        command.arg("-s");
-        match self.port {
-            Some(port) => command.arg(format!("--rsh=ssh -p {port}")),
-            None => command.arg("--rsh=ssh"),
+        let progress_label = match self {
+            Self::Local(_) => {
+                // Local builds can replace same-size files within the same second.
+                command.arg("--modify-window=-1");
+                "Copying"
+            }
+            Self::Ssh { port, .. } => {
+                command.arg("-s");
+                match port {
+                    Some(port) => command.arg(format!("--rsh=ssh -p {port}")),
+                    None => command.arg("--rsh=ssh"),
+                };
+                "Downloading"
+            }
         };
         command.args([
             "--recursive",
@@ -143,7 +201,7 @@ impl Source {
             .arg(destination)
             .stdin(list.reopen().context("reopen rsync file list")?);
         let status = if interactive {
-            pull_with_progress(&mut command)?
+            pull_with_progress(&mut command, progress_label)?
         } else {
             command
                 .stdout(Stdio::null())
@@ -155,7 +213,7 @@ impl Source {
     }
 }
 
-fn pull_with_progress(command: &mut Command) -> Result<ExitStatus> {
+fn pull_with_progress(command: &mut Command, label: &str) -> Result<ExitStatus> {
     // Keep diagnostics off the progress line, then replay them as normal.
     let mut diagnostics = tempfile::tempfile().context("capture rsync diagnostics")?;
     let started = Instant::now();
@@ -181,7 +239,7 @@ fn pull_with_progress(command: &mut Command) -> Result<ExitStatus> {
             && (shown.is_some()
                 || (percent < 100 && started.elapsed() >= Duration::from_millis(150)))
         {
-            let _ = write!(terminal, "\r\x1b[2KDownloading {percent}%");
+            let _ = write!(terminal, "\r\x1b[2K{label} {percent}%");
             let _ = terminal.flush();
             shown = Some(percent);
         }
@@ -257,7 +315,13 @@ mod tests {
         ] {
             let source = format!("ssh://{source}/");
             let parsed: Source = source.parse().unwrap();
-            assert_eq!(parsed.port, Some(2222));
+            assert!(matches!(
+                parsed,
+                Source::Ssh {
+                    port: Some(2222),
+                    ..
+                }
+            ));
             assert_eq!(parsed.to_string(), source);
             assert_eq!(parsed.rsync_target(), target);
         }

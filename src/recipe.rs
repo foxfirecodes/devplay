@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::{recipe_env::RecipeEnv, remote::Source};
+use crate::{recipe_env::RecipeEnv, source::Source};
 
 pub const RECIPE: &str = "devplay.toml";
 
@@ -37,7 +37,7 @@ command = ["dist/macos-aarch64/my-tool"]
 
 pub fn print_help() {
     print!(
-        r"Put {RECIPE} at the project root on the build machine.
+        r"Put {RECIPE} at the project root.
 
 {EXAMPLE}
 files    List existing build outputs relative to the project root.

@@ -3,7 +3,7 @@ mod cache;
 mod install;
 mod recipe;
 mod recipe_env;
-mod remote;
+mod source;
 
 use std::{
     env,
@@ -24,7 +24,7 @@ use crate::{
     cache::Cache,
     install::Installation,
     recipe::{RECIPE, Recipe},
-    remote::Source,
+    source::Source,
 };
 
 const RUN_INSTALLED: &str = ".run-installed";
@@ -43,7 +43,7 @@ struct Cli {
     /// Pull every file again, reusing existing recipe approvals.
     #[arg(long, conflicts_with = "offline")]
     refresh: bool,
-    /// Run the last successfully synced bundle without connecting.
+    /// Run the last successfully synced bundle without pulling files.
     #[arg(long)]
     offline: bool,
     #[command(subcommand)]
@@ -52,7 +52,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Save a short name for an SSH project.
+    /// Save a short name for a local or SSH project.
     Add {
         name: String,
         source: Source,
@@ -62,7 +62,7 @@ enum Action {
     },
     /// Remove a saved alias and uninstall its pinned commands.
     Remove { name: String },
-    /// List saved aliases and their SSH sources.
+    /// List saved aliases and their sources.
     List,
     /// Install a saved tool as a persistent command on PATH.
     Install {
@@ -222,7 +222,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("Uninstalled {name}");
             return Ok(());
         }
-        Action::Run { tool, args } if tool.contains(':') => (tool.parse()?, None, args),
+        Action::Run { tool, args } if tool.contains(':') => (Source::ssh(&tool)?, None, args),
         Action::Run { tool, args } => (load_alias(&aliases, &tool)?, Some(tool), args),
         Action::RunInstalled { .. } => unreachable!(),
         Action::Tool(words) => {
@@ -272,7 +272,7 @@ fn list_aliases(aliases: &Path) -> Result<()> {
 fn load_alias(aliases: &Path, name: &str) -> Result<Source> {
     check_alias(name)?;
     read_alias(aliases, name)?
-        .with_context(|| format!("unknown alias '{name}'; use dp add {name} 'HOST:~/project/path'"))
+        .with_context(|| format!("unknown alias '{name}'; use dp add {name} <source>"))
 }
 
 fn read_alias(aliases: &Path, name: &str) -> Result<Option<Source>> {

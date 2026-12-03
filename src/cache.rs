@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 use crate::{
     bundle::{self, BundleCommand, is_bundle_name, open_lock},
     recipe::{self, RECIPE, Recipe},
-    remote::Source,
+    source::Source,
 };
 
 pub struct Cache {

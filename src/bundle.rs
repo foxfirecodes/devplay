@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use crate::{
     recipe::{self, RECIPE, Recipe},
     recipe_env::RecipeEnv,
-    remote::Source,
+    source::Source,
 };
 
 pub struct BundleCommand {

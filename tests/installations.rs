@@ -27,7 +27,15 @@ impl Fixture {
         Self::executable(&project.join("tool"), b"#!/bin/sh\nprintf 'pinned\n'\n");
         Self::executable(
             &bin.join("rsync"),
-            b"#!/bin/sh\nfor destination do :; done\nexec /bin/cp -Rp \"$TEST_PROJECT\"/. \"$destination\"\n",
+            br#"#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+case "$1" in
+    /*) source=$1 ;;
+    *) source=$TEST_PROJECT ;;
+esac
+exec /bin/cp -Rp "$source"/. "$2"
+"#,
         );
         let fixture = Self { root, bin, project };
         fixture.set_recipe(RECIPE);
@@ -36,10 +44,14 @@ impl Fixture {
 
     fn set_recipe(&self, recipe: &[u8]) {
         fs::write(self.project.join("devplay.toml"), recipe).unwrap();
+        self.approve_recipe(SOURCE, recipe);
+    }
+
+    fn approve_recipe(&self, source: &str, recipe: &[u8]) {
         let approvals = self
             .config()
             .join("devplay/approvals")
-            .join(format!("{:x}", Sha256::digest(SOURCE.as_bytes())));
+            .join(format!("{:x}", Sha256::digest(source.as_bytes())));
         fs::create_dir_all(&approvals).unwrap();
         fs::write(approvals.join(format!("{:x}", Sha256::digest(recipe))), []).unwrap();
     }
@@ -110,6 +122,57 @@ impl Fixture {
         );
         assert!(!self.installation(name).join("builds").exists());
     }
+}
+
+#[test]
+fn local_installs_pin_independent_versions() {
+    let fixture = Fixture::new();
+    let project = fixture
+        .root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("build: local");
+    let assets = project.join("dist/assets");
+    fs::create_dir_all(&assets).unwrap();
+    let recipe = b"files = ['dist/']\ncommand = ['dist/tool']\n";
+    fs::write(project.join("devplay.toml"), recipe).unwrap();
+    fixture.approve_recipe(project.to_str().unwrap(), recipe);
+    Fixture::executable(
+        &project.join("dist/tool"),
+        b"#!/bin/sh\nexec /bin/cat \"${0%/*}/assets/version\"\n",
+    );
+    let version = assets.join("version");
+    fs::write(&version, b"one\n").unwrap();
+    fixture.succeeds(&["add", "tool", "./build: local/"]);
+    assert_eq!(
+        fs::read_to_string(fixture.alias("tool")).unwrap(),
+        project.to_str().unwrap()
+    );
+    let cached = fixture.dp(&["tool"]);
+    assert!(cached.status.success(), "{cached:?}");
+    assert_eq!(cached.stdout, b"one\n");
+    fixture.succeeds(&["install", "tool", "--as", "stable", "--bin-dir", "bin"]);
+
+    fs::write(&version, b"second\n").unwrap();
+    fixture.succeeds(&["install", "tool", "--as", "latest", "--bin-dir", "bin"]);
+    let launch = |name: &str| {
+        let output = Command::new(fixture.bin.join(name)).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    assert_eq!(launch("stable"), b"one\n");
+    assert_eq!(launch("latest"), b"second\n");
+
+    fs::write(&version, b"third build\n").unwrap();
+    fixture.succeeds(&["update", "latest"]);
+    fs::remove_dir_all(&project).unwrap();
+    fixture.fails(&["update", "latest"], "fetch devplay.toml");
+    assert_eq!(launch("stable"), b"one\n");
+    assert_eq!(launch("latest"), b"third build\n");
+    let offline = fixture.dp(&["--offline", "tool"]);
+    assert!(offline.status.success(), "{offline:?}");
+    assert_eq!(offline.stdout, b"one\n");
 }
 
 #[test]

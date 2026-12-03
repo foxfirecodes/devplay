@@ -3,7 +3,7 @@ name = "devplay"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Run tools locally from a remote development machine's build outputs"
+description = "Run and pin tools from local or SSH project directories"
 
 [[bin]]
 name = "dp"

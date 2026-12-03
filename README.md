@@ -1,7 +1,7 @@
 # Devplay
 
-`dp` pulls build outputs over SSH and runs them locally with your working
-directory, environment, and arguments.
+`dp` runs local or SSH build outputs with your working directory, environment,
+and arguments.
 
 ## Quick start
 
@@ -9,10 +9,10 @@ directory, environment, and arguments.
 cargo install --path . --locked
 ```
 
-Requires a Unix client, Rust 1.89+ to build, an SSH connection, and rsync 3.2+
-on both machines.
+Requires a Unix client, Rust 1.89+ to build, and rsync 3.2+. Remote sources also
+require an SSH connection and rsync 3.2+ on the build machine.
 
-Check in `devplay.toml` at the project root on the dev box.
+Check in `devplay.toml` at the project root.
 
 ```toml
 files = ["dist/MyDAW", "dist/default-plugins/"]
@@ -26,6 +26,9 @@ Build as usual, then run locally.
 dp add daw 'studio-box:~/src/my-daw'
 dp daw ./session.daw
 ```
+
+For a local project, use `dp add daw .` from its root or pass its directory.
+Devplay resolves relative paths when you save the alias.
 
 Devplay shows the full recipe and asks for approval the first time it sees
 each version. Approval trusts that project to supply builds that run with
@@ -144,6 +147,9 @@ The installed command runs offline with its bundled files. Devplay puts its
 launcher in `~/.local/bin` or another directory on `PATH` selected with
 `--bin-dir`.
 
+Install the same alias under several names with `--as` to pin each copy
+independently. `dp update <command>` pulls from that command's recorded source.
+
 `dp uninstall` takes the installed command name and keeps the saved alias.
 `dp remove daw` deletes the alias and uninstalls every command pinned from it,
 including commands installed with `--as`. Both commands refuse to delete a
@@ -158,7 +164,7 @@ recorded the originating alias, use `dp uninstall <command>` directly.
 | `dp add daw 'ssh://studio-box:2222/srv/my-daw'` | Save a remote project on a specific SSH port. |
 | `dp remove daw` | Remove a saved alias and its pinned commands. |
 | `dp uninstall my-daw` | Uninstall a pinned command and keep its saved alias. |
-| `dp list` | List saved aliases and their SSH sources in alphabetical order. |
+| `dp list` | List saved aliases and their sources in alphabetical order. |
 | `dp --help-config` | Show the recipe format and a copyable example. |
 | `dp --refresh daw` | Pull a fresh copy and reuse recipe approval. |
 | `dp --offline daw` | Run the last successful pull. |
