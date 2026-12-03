@@ -1,3 +1,12 @@
-[tasks.build]
-description = "Cross-compile Devplay for Linux and macOS"
-run = "zig build"
+[tools]
+zig = "0.17.1"
+"cargo:cargo-zigbuild" = "0.24.1"
+
+[tools.rust]
+version = "latest"
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]

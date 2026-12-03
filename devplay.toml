@@ -1,15 +1,15 @@
 [targets.linux-x86_64]
-files = ["zig-out/linux-x86_64/dp"]
-command = ["zig-out/linux-x86_64/dp"]
+files = ["dist/linux-x86_64/dp"]
+command = ["dist/linux-x86_64/dp"]
 
 [targets.linux-aarch64]
-files = ["zig-out/linux-aarch64/dp"]
-command = ["zig-out/linux-aarch64/dp"]
+files = ["dist/linux-aarch64/dp"]
+command = ["dist/linux-aarch64/dp"]
 
 [targets.macos-x86_64]
-files = ["zig-out/macos-x86_64/dp"]
-command = ["zig-out/macos-x86_64/dp"]
+files = ["dist/macos-x86_64/dp"]
+command = ["dist/macos-x86_64/dp"]
 
 [targets.macos-aarch64]
-files = ["zig-out/macos-aarch64/dp"]
-command = ["zig-out/macos-aarch64/dp"]
+files = ["dist/macos-aarch64/dp"]
+command = ["dist/macos-aarch64/dp"]

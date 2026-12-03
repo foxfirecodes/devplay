@@ -89,21 +89,18 @@ literal `{{`. In TOML single quotes, use `\$` and `\{{`.
 
 ## Cross-compile Devplay
 
-Use Zig 0.16 and a Rust toolchain with the target libraries installed.
-
 ```sh
-cargo install cargo-zigbuild --version 0.24.1 --locked
-rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-  x86_64-apple-darwin aarch64-apple-darwin
+mise install
 mise run build
 ```
 
-The Mise task runs `zig build`, which you can also call directly. It builds
-release binaries at `zig-out/<os>-<arch>/dp` for Linux (glibc) and macOS on
-x86-64 and ARM64. To build one, use `mise run build -Dplatform=macos-aarch64`.
+Mise installs Rust with the cross-compilation targets, Zig, and `cargo-zigbuild`.
+The build task runs `cargo zigbuild` and puts release binaries at
+`dist/<os>-<arch>/dp` for Linux (glibc) and macOS on x86-64 and ARM64.
+To build one, use `mise run build -Dplatform=macos-aarch64`.
 
 Point your alias at the checkout root. Its `devplay.toml` selects the matching
-build from `zig-out` for the machine running `dp`.
+build from `dist` for the machine running `dp`.
 
 ```sh
 dp add devplay 'build-box:~/src/devplay'

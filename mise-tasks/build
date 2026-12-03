@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+#MISE description="Cross-compile Devplay for Linux and macOS"
+#MISE raw_args=true
+set -euo pipefail
+
+platforms=(linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64)
+
+usage() {
+    printf 'Usage: mise run build [-Dplatform=PLATFORM]\n\nPlatforms: %s\n' "$*"
+}
+
+case $# in
+    0) ;;
+    1)
+        case $1 in
+            --help|-h) usage "${platforms[*]}"; exit 0 ;;
+            -Dplatform=*) platforms=("${1#*=}") ;;
+            *) usage "${platforms[*]}" >&2; exit 2 ;;
+        esac
+        ;;
+    *) usage "${platforms[*]}" >&2; exit 2 ;;
+esac
+
+target_dir=target/zig
+targets=()
+target_args=()
+for platform in "${platforms[@]}"; do
+    case $platform in
+        linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+        linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+        macos-x86_64) target=x86_64-apple-darwin ;;
+        macos-aarch64) target=aarch64-apple-darwin ;;
+        *) printf 'Unknown platform: %s\n' "$platform" >&2; exit 2 ;;
+    esac
+    targets+=("$target")
+    target_args+=(--target "$target")
+done
+
+# Prefer the Zig on the task's PATH over cargo-zigbuild's Python ziglang probe.
+zig_command=$(command -v zig)
+CARGO_ZIGBUILD_ZIG_COMMAND="$zig_command" CARGO_ZIGBUILD_ZIG_COMMAND_ARGS= \
+    cargo zigbuild --locked --release --bin dp --target-dir "$target_dir" "${target_args[@]}"
+
+for index in "${!platforms[@]}"; do
+    output="dist/${platforms[index]}"
+    mkdir -p "$output"
+    install -m 755 "$target_dir/${targets[index]}/release/dp" "$output/dp"
+done

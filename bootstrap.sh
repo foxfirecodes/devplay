@@ -23,12 +23,12 @@ fi
 
 builds=
 for platform in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64; do
-    binary=$repo/zig-out/$platform/dp
+    binary=$repo/dist/$platform/dp
     if [[ -f $binary && -s $binary && -r $binary && -x $binary ]]; then
         builds+=" $platform"
     fi
 done
-[[ -n $builds ]] || abort 'no executable Devplay builds in zig-out; run mise run build on the build box'
+[[ -n $builds ]] || abort 'no executable Devplay builds in dist; run mise run build on the build box'
 
 if [[ $# == 1 ]]; then
     host=$1
@@ -60,7 +60,7 @@ case $(uname -s):$(uname -m) in
     Darwin:arm64) platform=macos-aarch64 ;;
     *) die 'supported platforms are Linux and macOS on x86-64 and ARM64' ;;
 esac
-[[ "$builds " == *" $platform "* ]] || die "missing executable zig-out/$platform/dp; run mise run build -Dplatform=$platform on the build box"
+[[ "$builds " == *" $platform "* ]] || die "missing executable dist/$platform/dp; run mise run build -Dplatform=$platform on the build box"
 
 for tool in ssh scp rsync; do
     command -v "$tool" >/dev/null || die "install $tool on this machine first"
@@ -77,7 +77,7 @@ copy=(scp)
 if [[ -n $port ]]; then
     copy+=(-P "$port")
 fi
-"${copy[@]}" -- "$host:${repo%/}/zig-out/$platform/dp" "$dp" </dev/null
+"${copy[@]}" -- "$host:${repo%/}/dist/$platform/dp" "$dp" </dev/null
 chmod u+x "$dp"
 "$dp" --version >/dev/null || die "downloaded dp cannot run on this machine ($platform)"
 
