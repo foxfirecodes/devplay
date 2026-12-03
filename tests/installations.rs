@@ -24,20 +24,24 @@ impl Fixture {
         let project = root.path().join("project");
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&project).unwrap();
-        fs::write(project.join("devplay.toml"), RECIPE).unwrap();
         Self::executable(&project.join("tool"), b"#!/bin/sh\nprintf 'pinned\n'\n");
         Self::executable(
             &bin.join("rsync"),
             b"#!/bin/sh\nfor destination do :; done\nexec /bin/cp -Rp \"$TEST_PROJECT\"/. \"$destination\"\n",
         );
         let fixture = Self { root, bin, project };
-        let approvals = fixture
+        fixture.set_recipe(RECIPE);
+        fixture
+    }
+
+    fn set_recipe(&self, recipe: &[u8]) {
+        fs::write(self.project.join("devplay.toml"), recipe).unwrap();
+        let approvals = self
             .config()
             .join("devplay/approvals")
             .join(format!("{:x}", Sha256::digest(SOURCE.as_bytes())));
         fs::create_dir_all(&approvals).unwrap();
-        fs::write(approvals.join(format!("{:x}", Sha256::digest(RECIPE))), []).unwrap();
-        fixture
+        fs::write(approvals.join(format!("{:x}", Sha256::digest(recipe))), []).unwrap();
     }
 
     fn executable(path: &Path, bytes: &[u8]) {
@@ -47,6 +51,10 @@ impl Fixture {
 
     fn config(&self) -> PathBuf {
         self.root.path().join("config")
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.root.path().join("cache")
     }
 
     fn data(&self) -> PathBuf {
@@ -65,9 +73,12 @@ impl Fixture {
         Command::new(env!("CARGO_BIN_EXE_dp"))
             .current_dir(self.root.path())
             .env("XDG_CONFIG_HOME", self.config())
+            .env("XDG_CACHE_HOME", self.cache())
             .env("XDG_DATA_HOME", self.data())
+            .env("HOME", self.root.path().join("home"))
             .env("PATH", &self.bin)
             .env("TEST_PROJECT", &self.project)
+            .env_remove("DP_TEST_FORWARD")
             .args(args)
             .output()
             .unwrap()
@@ -99,6 +110,94 @@ impl Fixture {
         );
         assert!(!self.installation(name).join("builds").exists());
     }
+}
+
+#[test]
+fn launch_environment_uses_ordered_layers_and_the_active_bundle() {
+    let fixture = Fixture::new();
+    let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let recipe = r#"
+[targets.TEST_TARGET]
+files = ['tool', 'plugins/']
+command = ['tool', '$LITERAL']
+
+[targets.TEST_TARGET.env]
+BEFORE_OVERRIDE = "$LAYER"
+LAYER = "${LAYER}/target"
+AFTER_OVERRIDE = "$LAYER"
+PATH = ""
+
+[env]
+BEFORE_FORWARD = "$DP_TEST_FORWARD"
+DP_TEST_FORWARD = "later"
+Z_FIRST = "hello"
+A_SECOND = "$Z_FIRST"
+LAYER = "$A_SECOND"
+PLUGINS_DIR = "{{install_dir}}/plugins"
+STATE_DIR = "$HOME/.local/state/{{alias_name}}"
+LITERAL = "\\$Z_FIRST\\{{alias_name}}"
+REFERENCE = "$LITERAL"
+"#
+    .replace("TEST_TARGET", &target);
+    fixture.set_recipe(recipe.as_bytes());
+    fs::create_dir(fixture.project.join("plugins")).unwrap();
+    Fixture::executable(
+        &fixture.project.join("tool"),
+        br#"#!/bin/sh
+[ -d "$PLUGINS_DIR" ] || exit 1
+printf '[%s]\n' "$BEFORE_FORWARD" "$DP_TEST_FORWARD" "$BEFORE_OVERRIDE" "$AFTER_OVERRIDE" "$PATH" "$PLUGINS_DIR" "$STATE_DIR" "$REFERENCE" "$@"
+"#,
+    );
+
+    let check = |output: Output, bundle: &Path, home: &Path, alias: &str, layer: &str| {
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "[]\n[later]\n[hello]\n[hello/{layer}]\n[]\n[{}]\n[{}/.local/state/{alias}]\n[$Z_FIRST{{{{alias_name}}}}]\n[$LITERAL]\n[--tool-arg]\n",
+                bundle.join("files/plugins").display(),
+                home.display(),
+            )
+        );
+    };
+    fixture.succeeds(&["add", "daw", SOURCE]);
+    fixture.succeeds(&["add", "other", SOURCE]);
+    let online = fixture.dp(&["daw", "--tool-arg"]);
+    let cached = fixture
+        .cache()
+        .join("devplay")
+        .join(format!("{:x}", Sha256::digest(SOURCE.as_bytes())))
+        .join(target);
+    let bundle = cached.join(fs::read_to_string(cached.join("current")).unwrap());
+    let home = fixture.root.path().join("home");
+    check(online, &bundle, &home, "daw", "target");
+    check(
+        fixture.dp(&["--offline", "run", "other", "--", "--tool-arg"]),
+        &bundle,
+        &home,
+        "other",
+        "target",
+    );
+    fixture.fails(&["--offline", "run", SOURCE], "run a saved alias");
+
+    fixture.succeeds(&["install", "daw", "--as", "my-daw", "--bin-dir", "bin"]);
+    let installation = fixture.installation("my-daw");
+    let installed = || installation.join(fs::read_link(installation.join("current")).unwrap());
+    let launch_home = fixture.root.path().join("home 'at launch'");
+    let launch = || {
+        Command::new(fixture.bin.join("my-daw"))
+            .env("HOME", &launch_home)
+            .env("PATH", "")
+            .env_remove("DP_TEST_FORWARD")
+            .arg("--tool-arg")
+            .output()
+            .unwrap()
+    };
+    check(launch(), &installed(), &launch_home, "daw", "target");
+
+    fixture.set_recipe(recipe.replace("/target\"", "/updated\"").as_bytes());
+    fixture.succeeds(&["update", "my-daw"]);
+    check(launch(), &installed(), &launch_home, "daw", "updated");
 }
 
 #[test]

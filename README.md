@@ -51,6 +51,39 @@ architecture of the running `dp` exactly and pulls just that bundle. The same
 selection applies to offline runs, installs, and updates. Any builder can
 produce the outputs as long as they're available at the paths in the recipe.
 
+## Set the tool's environment
+
+Use `[env]` with either recipe format. For a platform-specific recipe, add
+`[targets.<os>-<arch>.env]` to override variables for that target.
+
+```toml
+[env]
+TOOL_DATA = "{{install_dir}}/dist"
+PLUGINS_DIR = "$TOOL_DATA/default-plugins"
+STATE_DIR = "$HOME/.local/state/{{alias_name}}"
+LITERAL = "\\$HOME \\{{alias_name}}"
+
+[targets.linux-x86_64.env]
+PLUGINS_DIR = "${TOOL_DATA}/linux-x86_64/plugins"
+```
+
+Devplay starts with the local environment at launch, evaluates `[env]` in
+declaration order, then evaluates the selected target's entries in their own
+order. `$VAR` and `${VAR}` see inherited values and assignments made so far.
+Unset variables expand to an empty string. An assignment such as
+`PATH = "{{install_dir}}/bin:$PATH"` can extend the current value of a variable.
+The resulting variables are passed to the tool.
+
+`{{install_dir}}` is the absolute directory containing the synced project files,
+with the paths listed in `files` relative to it. It points to the active run's
+cached or installed bundle. `{{alias_name}}` is the saved alias, including when
+the command was installed with `--as`. A direct SSH run that uses
+`{{alias_name}}` needs a saved alias. For older installs with no recorded
+alias, expansion uses the installed command name.
+
+In TOML double quotes, use `\\$` for a literal dollar sign and `\\{{` for a
+literal `{{`. In TOML single quotes, use `\$` and `\{{`.
+
 ## Cross-compile Devplay
 
 Use Zig 0.16 and a Rust toolchain with the target libraries installed.

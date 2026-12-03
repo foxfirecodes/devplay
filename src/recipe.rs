@@ -10,18 +10,25 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::remote::Source;
+use crate::{recipe_env::RecipeEnv, remote::Source};
 
 pub const RECIPE: &str = "devplay.toml";
 
 const EXAMPLE: &str = r#"# devplay.toml at the project root
 files = ["dist/my-tool", "dist/default-plugins/"]
 command = ["dist/my-tool"]
+
+[env]
+PLUGINS_DIR = "{{install_dir}}/dist/default-plugins"
+STATE_DIR = "$HOME/.local/state/{{alias_name}}"
 "#;
 
 const TARGET_EXAMPLE: &str = r#"[targets.linux-x86_64]
 files = ["dist/linux-x86_64/my-tool"]
 command = ["dist/linux-x86_64/my-tool"]
+
+[targets.linux-x86_64.env]
+TOOL_DIR = "{{install_dir}}/dist/linux-x86_64"
 
 [targets.macos-aarch64]
 files = ["dist/macos-aarch64/my-tool"]
@@ -30,7 +37,7 @@ command = ["dist/macos-aarch64/my-tool"]
 
 pub fn print_help() {
     print!(
-        "Put {RECIPE} at the project root on the build machine.
+        r"Put {RECIPE} at the project root on the build machine.
 
 {EXAMPLE}
 files    List existing build outputs relative to the project root.
@@ -40,6 +47,12 @@ files    List existing build outputs relative to the project root.
 command  List the executable path followed by any default arguments.
          Include the executable in files directly or inside a listed directory.
          Arguments are literal. Devplay appends the caller's arguments.
+
+env      Set variables for the launched tool. Entries run in order, starting
+         from the caller's environment, then the selected target can override them.
+         Use $VAR or ${{VAR}} to expand a variable. An unset variable expands to empty.
+         Use {{{{install_dir}}}} for the synced files directory and {{{{alias_name}}}}
+         for the saved alias. In double quotes, use \\$ and \\{{{{ for literal $ and {{{{.
 
 For platform-specific builds, put files and command inside targets.<os>-<arch>
 tables. Devplay selects the exact match for the machine running dp.
@@ -60,6 +73,8 @@ pub fn local_target() -> String {
 struct RecipeFile {
     files: Option<Vec<String>>,
     command: Option<Vec<String>>,
+    #[serde(default)]
+    env: RecipeEnv,
     targets: Option<BTreeMap<String, Recipe>>,
 }
 
@@ -68,6 +83,8 @@ struct RecipeFile {
 pub struct Recipe {
     pub files: Vec<String>,
     pub command: Vec<String>,
+    #[serde(default)]
+    pub env: RecipeEnv,
 }
 
 impl Recipe {
@@ -90,19 +107,28 @@ impl Recipe {
         let RecipeFile {
             files,
             command,
+            env,
             targets,
         } = toml::from_str(text).with_context(|| format!("parse {RECIPE}"))?;
         let mut recipe = match (files, command, targets) {
-            (Some(files), Some(command), None) => Self { files, command },
+            (Some(files), Some(command), None) => Self {
+                files,
+                command,
+                env,
+            },
             (None, None, Some(mut targets)) => {
                 ensure!(
                     !targets.is_empty(),
                     "recipe targets must contain at least one platform"
                 );
-                targets.remove(target).with_context(|| {
+                let mut selected = targets.remove(target).with_context(|| {
                     let available = targets.keys().cloned().collect::<Vec<_>>().join(", ");
                     format!("{RECIPE} has no target for {target}; available targets: {available}")
-                })?
+                })?;
+                let mut env = env;
+                env.extend(selected.env);
+                selected.env = env;
+                selected
             }
             _ => {
                 anyhow::bail!("{RECIPE} must define either top-level files and command or targets")
@@ -235,6 +261,20 @@ mod tests {
         .unwrap();
         assert_eq!(recipe.files, ["dist/app", "dist/default plugins"]);
         assert_eq!(recipe.command, ["dist/app", "--label", "a b", "$LITERAL"]);
+    }
+
+    #[test]
+    fn reports_invalid_environment_entries() {
+        for (entry, message) in [
+            ("KEY = 3", "expected a string"),
+            ("'A=B' = 'value'", "invalid env variable name"),
+            (r#"KEY = "\u0000""#, "value cannot contain NUL bytes"),
+            ("KEY = '{{typo}}'", "unknown placeholder {{typo}}"),
+        ] {
+            let recipe = format!("files = ['tool']\ncommand = ['tool']\n[env]\n{entry}");
+            let error = Recipe::parse(recipe.as_bytes()).err().unwrap();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
     }
 
     #[test]

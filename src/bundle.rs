@@ -1,8 +1,10 @@
 use std::{
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -10,12 +12,15 @@ use tempfile::TempDir;
 
 use crate::{
     recipe::{self, RECIPE, Recipe},
+    recipe_env::RecipeEnv,
     remote::Source,
 };
 
 pub struct BundleCommand {
     pub executable: PathBuf,
     pub default_args: Vec<String>,
+    pub env: RecipeEnv,
+    install_dir: PathBuf,
 }
 
 impl BundleCommand {
@@ -39,7 +44,16 @@ impl BundleCommand {
         Ok(Self {
             executable,
             default_args: command.collect(),
+            env: recipe.env,
+            install_dir: files,
         })
+    }
+
+    pub fn exec(&self, alias: Option<&str>, args: Vec<OsString>) -> Result<()> {
+        let mut command = Command::new(&self.executable);
+        command.args(&self.default_args).args(args);
+        self.env.apply(&mut command, &self.install_dir, alias)?;
+        Err(command.exec()).with_context(|| format!("run {}", self.executable.display()))
     }
 }
 

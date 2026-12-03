@@ -2,6 +2,7 @@ mod bundle;
 mod cache;
 mod install;
 mod recipe;
+mod recipe_env;
 mod remote;
 
 use std::{
@@ -10,16 +11,23 @@ use std::{
     fs::{self, File},
     io,
     io::Write,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
 use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use tempfile::NamedTempFile;
 
-use crate::{cache::Cache, install::Installation, remote::Source};
+use crate::{
+    bundle::BundleCommand,
+    cache::Cache,
+    install::Installation,
+    recipe::{RECIPE, Recipe},
+    remote::Source,
+};
+
+const RUN_INSTALLED: &str = ".run-installed";
 
 #[derive(Parser)]
 #[command(
@@ -77,6 +85,13 @@ enum Action {
         #[arg(last = true)]
         args: Vec<OsString>,
     },
+    #[command(name = RUN_INSTALLED, hide = true)]
+    RunInstalled {
+        bundle: PathBuf,
+        alias: String,
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
     #[command(external_subcommand)]
     Tool(Vec<OsString>),
 }
@@ -101,6 +116,15 @@ fn run(cli: Cli) -> Result<()> {
             .error(ErrorKind::MissingSubcommand, "dp requires a subcommand")
             .exit()
     });
+    if let Action::RunInstalled {
+        bundle,
+        alias,
+        args,
+    } = action
+    {
+        let recipe = Recipe::parse(&Recipe::read(&bundle.join(RECIPE))?)?;
+        return BundleCommand::open(&bundle, recipe)?.exec(Some(&alias), args);
+    }
     let config = state_dir("XDG_CONFIG_HOME", ".config")?;
     let aliases = config.join("aliases");
     if matches!(
@@ -112,7 +136,7 @@ fn run(cli: Cli) -> Result<()> {
             "--refresh and --offline apply to runs"
         );
     }
-    let (source, args) = match action {
+    let (source, alias, args) = match action {
         Action::Add {
             name,
             source,
@@ -198,29 +222,25 @@ fn run(cli: Cli) -> Result<()> {
             println!("Uninstalled {name}");
             return Ok(());
         }
-        Action::Run { tool, args } => (resolve(&aliases, &tool)?, args),
+        Action::Run { tool, args } if tool.contains(':') => (tool.parse()?, None, args),
+        Action::Run { tool, args } => (load_alias(&aliases, &tool)?, Some(tool), args),
+        Action::RunInstalled { .. } => unreachable!(),
         Action::Tool(words) => {
             let mut words = words.into_iter();
             let name = words.next().context("expected an alias")?;
             let name = name.to_str().context("alias must be UTF-8")?;
-            (load_alias(&aliases, name)?, words.collect())
+            (
+                load_alias(&aliases, name)?,
+                Some(name.to_owned()),
+                words.collect(),
+            )
         }
     };
     let cache_root = state_dir("XDG_CACHE_HOME", ".cache")?;
     let cached =
         Cache::open(&cache_root, &source)?.prepare(&config, &source, cli.offline, cli.refresh)?;
-    let mut command = Command::new(&cached.command.executable);
-    command.args(&cached.command.default_args).args(args);
     cached.inherit_lease()?;
-    Err(command.exec()).with_context(|| format!("run {}", cached.command.executable.display()))
-}
-
-fn resolve(aliases: &Path, tool: &str) -> Result<Source> {
-    if tool.contains(':') {
-        tool.parse()
-    } else {
-        load_alias(aliases, tool)
-    }
+    cached.command.exec(alias.as_deref(), args)
 }
 
 fn list_aliases(aliases: &Path) -> Result<()> {

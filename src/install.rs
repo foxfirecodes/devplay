@@ -14,6 +14,7 @@ use anyhow::{Context, Result, ensure};
 use tempfile::TempDir;
 
 use crate::{
+    RUN_INSTALLED,
     bundle::{self, BundleCommand, is_bundle_name, open_lock},
     remote::Source,
 };
@@ -217,7 +218,14 @@ impl Installation {
         fs::create_dir_all(&builds).context("create installed builds directory")?;
         let (stage, command) = bundle::stage(&builds, config, source, basis, action)?;
         registration.write(stage.path())?;
-        write_launcher(&stage.path().join("launch"), &command)?;
+        let alias = registration
+            .alias
+            .as_deref()
+            .and_then(Path::file_name)
+            // Installations that predate alias tracking retain their command name.
+            .or_else(|| self.root.file_name())
+            .context("name installed command")?;
+        write_launcher(stage.path(), &command, alias)?;
 
         let switch = TempDir::new_in(&self.root).context("stage installation pointer")?;
         let next = switch.path().join("next");
@@ -325,13 +333,33 @@ fn find_launcher_path(name: &str, bin_dir: Option<&Path>) -> Result<PathBuf> {
     )
 }
 
-fn write_launcher(path: &Path, command: &BundleCommand) -> Result<()> {
-    let mut script = File::create_new(path).context("create launcher")?;
+fn write_launcher(build: &Path, command: &BundleCommand, alias: &OsStr) -> Result<()> {
+    let mut script = File::create_new(build.join("launch")).context("create launcher")?;
     script.write_all(b"#!/bin/sh\nexec ")?;
-    write_shell_arg(&mut script, command.executable.as_os_str())?;
-    for arg in &command.default_args {
-        script.write_all(b" ")?;
-        write_shell_arg(&mut script, OsStr::new(arg))?;
+    if command.env.is_empty() {
+        write_shell_arg(&mut script, command.executable.as_os_str())?;
+        for arg in &command.default_args {
+            script.write_all(b" ")?;
+            write_shell_arg(&mut script, OsStr::new(arg))?;
+        }
+    } else {
+        // Keep the evaluator with this build so the launcher works on its own.
+        let runner = build.join("runner");
+        fs::copy(
+            env::current_exe().context("find Devplay executable")?,
+            &runner,
+        )
+        .context("copy Devplay runner into installed build")?;
+        write_shell_arg(&mut script, runner.as_os_str())?;
+        for arg in [
+            OsStr::new(RUN_INSTALLED),
+            build.as_os_str(),
+            alias,
+            OsStr::new("--"),
+        ] {
+            script.write_all(b" ")?;
+            write_shell_arg(&mut script, arg)?;
+        }
     }
     script.write_all(b" \"$@\"\n")?;
     script.set_permissions(fs::Permissions::from_mode(0o755))?;
@@ -354,26 +382,23 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    use crate::recipe::Recipe;
+
     #[test]
     fn launcher_passes_arguments_literally_through_a_path_with_quotes() {
         let root = TempDir::new().unwrap();
-        let executable = root.path().join("tool 'with spaces'");
+        fs::create_dir(root.path().join("files")).unwrap();
+        let executable = root.path().join("files/tool 'with spaces'");
         fs::write(&executable, b"#!/bin/sh\nprintf '[%s]' \"$@\"\nexit 23\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let launcher = root.path().join("launch");
-        write_launcher(
-            &launcher,
-            &BundleCommand {
-                executable,
-                default_args: vec![
-                    "$HOME".into(),
-                    "quoted 'arg'".into(),
-                    "".into(),
-                    "a\nb".into(),
-                ],
-            },
+        let recipe = Recipe::parse(
+            br#"files = ["tool 'with spaces'"]
+command = ["tool 'with spaces'", "$HOME", "quoted 'arg'", "", "a\nb"]"#,
         )
         .unwrap();
+        let command = BundleCommand::open(root.path(), recipe).unwrap();
+        write_launcher(root.path(), &command, OsStr::new("tool")).unwrap();
         let output = Command::new(launcher)
             .args(["a b", "--help"])
             .output()
