@@ -9,7 +9,7 @@ use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
 use tempfile::NamedTempFile;
 
 use crate::{
-    bundle::{self, BundleCommand, is_bundle_name, open_lock},
+    bundle::{self, BundleCommand, is_bundle_name, lock_operation, open_lock},
     recipe::{self, RECIPE, Recipe},
     source::Source,
 };
@@ -31,7 +31,7 @@ impl Cache {
         let project = cache.join(key.as_str());
         fs::create_dir_all(&project).context("create project cache")?;
         let lock = open_lock(&project.join("lock")).context("open project cache lock")?;
-        lock.lock().context("lock project cache")?;
+        lock_operation(&lock, "project cache")?;
         Ok(Self {
             project,
             _lock: lock,

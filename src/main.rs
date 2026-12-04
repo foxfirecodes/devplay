@@ -296,7 +296,7 @@ fn lock_alias(config: &Path, name: &str) -> Result<File> {
     let dir = config.join("alias-locks");
     fs::create_dir_all(&dir).context("create alias lock directory")?;
     let lock = bundle::open_lock(&dir.join(name)).context("open alias lock")?;
-    lock.lock().context("lock alias")?;
+    bundle::lock_operation(&lock, "alias")?;
     Ok(lock)
 }
 

@@ -3,6 +3,9 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use sha2::{Digest, Sha256};
@@ -48,12 +51,15 @@ exec /bin/cp -Rp "$source"/. "$2"
     }
 
     fn approve_recipe(&self, source: &str, recipe: &[u8]) {
-        let approvals = self
-            .config()
-            .join("devplay/approvals")
-            .join(format!("{:x}", Sha256::digest(source.as_bytes())));
+        let approvals = self.approvals(source);
         fs::create_dir_all(&approvals).unwrap();
         fs::write(approvals.join(format!("{:x}", Sha256::digest(recipe))), []).unwrap();
+    }
+
+    fn approvals(&self, source: &str) -> PathBuf {
+        self.config()
+            .join("devplay/approvals")
+            .join(format!("{:x}", Sha256::digest(source.as_bytes())))
     }
 
     fn executable(path: &Path, bytes: &[u8]) {
@@ -261,6 +267,37 @@ printf '[%s]\n' "$BEFORE_FORWARD" "$DP_TEST_FORWARD" "$BEFORE_OVERRIDE" "$AFTER_
     fixture.set_recipe(recipe.replace("/target\"", "/updated\"").as_bytes());
     fixture.succeeds(&["update", "my-daw"]);
     check(launch(), &installed(), &launch_home, "daw", "updated");
+}
+
+#[test]
+fn commands_report_busy_when_an_update_holds_the_recipe_and_installation_locks() {
+    let fixture = Fixture::new();
+    fixture.succeeds(&["add", "daw", SOURCE]);
+    fixture.succeeds(&["install", "daw", "--bin-dir", "bin"]);
+
+    let hold_lock = |path| {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.lock().unwrap();
+        file
+    };
+    let approval = hold_lock(fixture.approvals(SOURCE).join("lock"));
+    let installation = hold_lock(fixture.installation("daw").join("lock"));
+
+    thread::scope(|scope| {
+        let (done, release) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            // Release the locks even if a regression makes dp wait for them.
+            let _ = release.recv_timeout(Duration::from_secs(5));
+            drop((approval, installation));
+        });
+        fixture.fails(&["daw"], "recipe approval is busy");
+        fixture.fails(&["install", "daw"], "installation is busy");
+        fixture.fails(&["uninstall", "daw"], "installation is busy");
+        drop(done);
+    });
+
+    fixture.succeeds(&["daw"]);
+    fixture.succeeds(&["uninstall", "daw"]);
 }
 
 #[test]

@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 use crate::{
     RUN_INSTALLED,
-    bundle::{self, BundleCommand, is_bundle_name, open_lock},
+    bundle::{self, BundleCommand, is_bundle_name, lock_operation, open_lock},
     source::Source,
 };
 
@@ -58,7 +58,7 @@ impl Installation {
     }
 
     fn lock(root: PathBuf, lock: File) -> Result<Self> {
-        lock.lock().context("lock installation")?;
+        lock_operation(&lock, "installation")?;
         Ok(Self { root, _lock: lock })
     }
 

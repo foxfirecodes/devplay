@@ -1,6 +1,6 @@
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
@@ -80,7 +80,7 @@ pub fn stage(
     fs::create_dir_all(&approvals).context("create approval directory")?;
     {
         let lock = open_lock(&approvals.join("lock")).context("open recipe approval lock")?;
-        lock.lock().context("lock recipe approval")?;
+        lock_operation(&lock, "recipe approval")?;
         let approval = approvals.join(recipe::digest(&bytes));
         if !approval.try_exists()? {
             recipe::review(source, &bytes, action)?;
@@ -114,6 +114,16 @@ pub fn open_lock(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)
+}
+
+pub fn lock_operation(lock: &File, resource: &str) -> Result<()> {
+    match lock.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => anyhow::bail!(
+            "{resource} is busy in another dp command; finish or cancel that command and retry"
+        ),
+        Err(TryLockError::Error(error)) => Err(error).with_context(|| format!("lock {resource}")),
+    }
 }
 
 pub fn is_bundle_name(name: &str) -> bool {
